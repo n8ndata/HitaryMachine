@@ -113,6 +113,17 @@ function formatTimeString(timeStr, isReadyTime) {
   if (!timeStr) return "";
   var val = String(timeStr).trim();
   
+  // ค่าที่เป็นตัวเลขลอยตัวล้วน ๆ (เช่น 1.000243056, 0.87068287) คือเวลาที่ถูก Google Sheets
+  // แปลงเป็น serial ของวัน (24:00:23 → 1.0002..., 20:53:47 → 0.8706...) เมื่อเซลล์ไม่ได้เป็น format "@"
+  // → แปลงกลับเป็น HH:MM:SS ทุกครั้งที่อ่าน/เขียน เพื่อไม่ให้ตัวเลขประหลาดหลุดเข้าชีตหรือเว็บแอป
+  if (/^\d+(\.\d+)?$/.test(val)) {
+    var totalSec = Math.round(parseFloat(val) * 24 * 3600);
+    var hh = Math.floor(totalSec / 3600);
+    var mm = Math.floor((totalSec % 3600) / 60);
+    var ss = totalSec % 60;
+    val = ("0" + hh).slice(-2) + ":" + ("0" + mm).slice(-2) + ":" + ("0" + ss).slice(-2);
+  }
+  
   // ป้องกันเคสติดรูปแบบ Date Object / GMT ยาวๆ
   if (val.indexOf("GMT") !== -1 || val.length > 8) {
     var match = val.match(/\d{2}:\d{2}:\d{2}/);
@@ -136,7 +147,7 @@ function migrateLegacySheetNames(ss) {
       if (name.indexOf("CNC_") === 0) {
         var newName = null;
         if (name === "CNC_Master_Dashboard") newName = "ROUTER_Master_Dashboard";
-        else if (name === "CNC_Master_Backup") newName = "ROUTER_Master_Backup";
+        else if (name === "CNC_Master_Backup") newName = "ROUTER_Master_Backup"; // ชีต Backup เดิมคงชื่อไว้ (ไม่อัปเดตอีกแล้ว)
         else if (name.indexOf("CNC_Dashboard_") === 0) newName = "ROUTER_Dashboard_" + name.substring("CNC_Dashboard_".length);
         if (newName && newName !== name && !ss.getSheetByName(newName)) {
           sheets[s].setName(newName);
@@ -150,34 +161,6 @@ function migrateLegacySheetNames(ss) {
 
 // รหัสผ่าน Admin เก็บไว้ในฝั่งเซิร์ฟเวอร์เท่านั้น (ไม่เปิดเผยในเว็บ)
 var ADMIN_PASSWORD = "st1910";
-function syncRealtimeBackup(ss, fromSheet) {
-  var masterSheet = fromSheet || getLatestMonthSheetWithData(ss) || ss.getSheetByName("ROUTER_Master_Dashboard") || ss.getSheetByName("CNC_Master_Dashboard");
-  if (!masterSheet) return;
-
-  var backupSheet = ss.getSheetByName("ROUTER_Master_Backup");
-  if (!backupSheet) {
-    var legacyBackup = ss.getSheetByName("CNC_Master_Backup");
-    if (legacyBackup) {
-      legacyBackup.setName("ROUTER_Master_Backup");
-      backupSheet = legacyBackup;
-    } else {
-      backupSheet = ss.insertSheet("ROUTER_Master_Backup");
-    }
-  }
-
-  var now = new Date();
-  var lastRow = masterSheet.getLastRow();
-  var lastCol = masterSheet.getLastColumn();
-
-  if (lastRow > 0 && lastCol > 0) {
-    // สำรองข้อมูลลง backup sheet โดยไม่แตะต้องเซลล์ A1 ของ masterSheet เพื่อรักษาชื่อหัวตาราง Machine No.10 ไว้
-    backupSheet.clear();
-    masterSheet.getRange(1, 1, lastRow, lastCol).copyTo(backupSheet.getRange(1, 1));
-    backupSheet.insertRowBefore(1);
-    backupSheet.getRange(1, 1).setValue("Real-time Backup Sync Timestamp: " + now.toLocaleString() + " (Source: " + masterSheet.getName() + ")");
-    backupSheet.getRange(1, 1).setFontWeight("bold").setFontColor("#10b981");
-  }
-}
 
 // ==== ระบบจัดการชีตรายเดือน: ชื่อหน้า sheet ระบุเดือน+ปี เช่น ROUTER_Dashboard_Oct2026 ====
 // เมื่อข้อมูลเปลี่ยนเป็นเดือนใหม่ ระบบจะสร้างหน้า sheet + template ของเดือนนั้นให้อัตโนมัติ
@@ -353,6 +336,26 @@ function legacySheetContainsMonth(legacySheet, year, monthIdx) {
   return false;
 }
 
+// เขียนหัวตาราง Day + Date ครบทุกวันของเดือนลงคอลัมน์ B ถึง B+daysInMonth-1 ที่แถวที่กำหนด
+// (headerRow = แถวของ "Day", headerRow+1 = แถวของ "Date")
+// ใช้ทั้งตอนสร้าง Template รายเดือน และตอนเพิ่มเครื่องใหม่ใน doPost — หลักการคือ "สร้างวันทั้งหมดก่อน
+// แล้วข้อมูลของแต่ละวันจะถูกจัดลงคอลัมน์วันที่ตรงกันเอง" เพื่อให้ตารางทุกเครื่องมีคอลัมน์วันที่ครบเหมือนกัน
+function writeMonthDayHeaders(sheet, headerRow, year, monthIdx) {
+  var dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  var daysInMonth = new Date(year, monthIdx + 1, 0).getDate();
+  var dayVals = [];
+  var dateVals = [];
+  for (var d = 1; d <= daysInMonth; d++) {
+    var curr = new Date(year, monthIdx, d);
+    dayVals.push(dayNames[curr.getDay()]);
+    dateVals.push(("0" + d).slice(-2) + "/" + MONTH_ABBR[monthIdx] + "/" + year);
+  }
+  // บังคับรูปแบบข้อความ (@) กัน Sheets แปลง "26/Oct/2026" เป็น Date object อัตโนมัติ
+  sheet.getRange(headerRow, 2, 1, daysInMonth).setNumberFormat("@").setValues([dayVals]);
+  sheet.getRange(headerRow + 1, 2, 1, daysInMonth).setNumberFormat("@").setValues([dateVals]);
+  sheet.getRange(headerRow, 2, 2, daysInMonth).setFontWeight("bold").setHorizontalAlignment("center");
+}
+
 // ฟังก์ชันสร้าง Template เปล่า 1 เดือน (ตามจำนวนวันจริงของเดือนที่กำหนด) ลงในหน้า sheet ที่ระบุ สำหรับทุกเครื่องจักร (10-27 และ 43-54)
 function buildMonthlyTemplate(sheet, year, monthIdx) {
   var metrics = [
@@ -390,17 +393,8 @@ function buildMonthlyTemplate(sheet, year, monthIdx) {
     // บังคับเป็นรูปแบบข้อความ (@) กันการแปลงวันที่/เวลาอัตโนมัติของ Google Sheets
     sheet.getRange(currentRow, 2, 7, daysInMonth).setNumberFormat("@");
 
-    for (var d = 0; d < daysInMonth; d++) {
-      var currDate = new Date(year, monthIdx, d + 1);
-      var dayStr = dayNames[currDate.getDay()];
-      var dateStr = ("0" + currDate.getDate()).slice(-2) + "/" + engMonths[currDate.getMonth() + 1] + "/" + currDate.getFullYear();
-
-      var targetCol = d + 2;
-      sheet.getRange(currentRow, targetCol).setValue(dayStr);
-      sheet.getRange(currentRow + 1, targetCol).setValue(dateStr);
-
-      sheet.getRange(currentRow, targetCol, 2, 1).setFontWeight("bold").setHorizontalAlignment("center");
-    }
+    // สร้างคอลัมน์ Day + Date ครบทุกวันของเดือนก่อน (แล้วข้อมูลจะถูกจัดลงคอลัมน์วันที่ตรงกันเองตอนซิงค์)
+    writeMonthDayHeaders(sheet, currentRow, year, monthIdx);
 
     sheet.getRange(currentRow, 1, 7, daysInMonth + 1).setBorder(true, true, true, true, true, true, "#334155", SpreadsheetApp.BorderStyle.SOLID);
     currentRow += 7 + 2;
@@ -419,7 +413,6 @@ function createMonthlyTemplate() {
   if (!sheet) sheet = ss.insertSheet(name);
   sheet.clear();
   buildMonthlyTemplate(sheet, now.getFullYear(), now.getMonth());
-  syncRealtimeBackup(ss);
 }
 
 // ฟังก์ชันรับข้อมูล POST และอัปเดตแบบสะสมข้อมูล (ไม่ลบข้อมูลเก่า/ไม่ซ้อนทับ)
@@ -463,7 +456,6 @@ function doPost(e) {
           try { ssClear.deleteSheet(sh); } catch (_) {}
         }
       });
-      try { syncRealtimeBackup(ssClear); } catch (_) {}
       return ContentService.createTextOutput(JSON.stringify({
         result: "success",
         recordsUpdated: 0,
@@ -557,6 +549,15 @@ function doPost(e) {
             sheet.getRange(machineHeaderRow + 1 + m, 1).setValue(metrics[m]);
           }
           sheet.getRange(machineHeaderRow + 1, 1, 7, 1).setFontWeight("bold").setBackground("#0f172a").setFontColor("#ffffff");
+
+          // สร้างคอลัมน์ Day + Date ครบทุกวันของเดือนก่อน (เหมือน Template) แล้วข้อมูลด้านล่างจะถูกจัดลงคอลัมน์วันที่ตรงกันเอง
+          writeMonthDayHeaders(sheet, machineHeaderRow + 1, grp.year, grp.monthIdx);
+
+          // บังคับ format ข้อความ (@) ให้แถวข้อมูลเวลา (Ready/Working/Waiting/Standstill/Duty) ด้วย
+          // มิฉะนั้น Google Sheets จะแปลง "24:00:23" เป็นตัวเลข serial ของวัน (เช่น 1.000243056) ทันทีที่เขียนลงเซลล์
+          var daysInMonthBlock = new Date(grp.year, grp.monthIdx + 1, 0).getDate();
+          sheet.getRange(machineHeaderRow + 3, 2, 5, daysInMonthBlock).setNumberFormat("@");
+
           headerRowMap[machineName] = machineHeaderRow;
         }
 
@@ -632,29 +633,59 @@ function doPost(e) {
           if (blockWidth > 0) {
             var block = sheet.getRange(tableStartRow, 2, 7, blockWidth).getValues();
 
+            // เทียบค่าเดิมก่อนเขียน: ถ้าข้อมูลทุกช่องเหมือนเดิมอยู่แล้ว ข้ามการเขียนและจัด format ทั้งหมด
+            // (ช่วยให้ auto-sync ที่ส่งข้อมูลซ้ำเดิมกลับขึ้น Sheet ทำงานเร็วขึ้นมาก)
+            var blockChanged = false;
             for (var k = 0; k < colIndexes.length; k++) {
               var ci = parseInt(colIndexes[k], 10);
               var idxInBlock = ci - 2;
               if (idxInBlock >= 0 && idxInBlock < blockWidth) {
                 var u = updates[ci];
-                block[0][idxInBlock] = u.day;
-                block[1][idxInBlock] = u.date;
-                if (u.ready) block[2][idxInBlock] = u.ready;
-                if (u.working) block[3][idxInBlock] = u.working;
-                if (u.waiting) block[4][idxInBlock] = u.waiting;
-                if (u.standstill) block[5][idxInBlock] = u.standstill;
-                if (u.duty) block[6][idxInBlock] = u.duty;
-                recordsUpdated++;
+                var desired = {};
+                desired[0] = u.day;
+                desired[1] = u.date;
+                if (u.ready) desired[2] = u.ready;
+                if (u.working) desired[3] = u.working;
+                if (u.waiting) desired[4] = u.waiting;
+                if (u.standstill) desired[5] = u.standstill;
+                if (u.duty) desired[6] = u.duty;
+
+                var rowDiffers = false;
+                for (var dr = 0; dr < 7; dr++) {
+                  if (desired[dr] !== undefined && String(block[dr][idxInBlock] || "") !== String(desired[dr])) {
+                    rowDiffers = true;
+                    break;
+                  }
+                }
+                if (rowDiffers) {
+                  for (var dr2 = 0; dr2 < 7; dr2++) {
+                    if (desired[dr2] !== undefined) block[dr2][idxInBlock] = desired[dr2];
+                  }
+                  blockChanged = true;
+                  recordsUpdated++;
+                }
               }
             }
 
-            sheet.getRange(tableStartRow, 2, 7, blockWidth).setNumberFormat("@");
-            sheet.getRange(tableStartRow, 2, 7, blockWidth).setValues(block);
+            if (blockChanged) {
+              sheet.getRange(tableStartRow, 2, 7, blockWidth).setNumberFormat("@");
+              sheet.getRange(tableStartRow, 2, 7, blockWidth).setValues(block);
 
-            // จัดรูปแบบเป็นชุด (batch)
-            sheet.getRange(tableStartRow, 2, 2, blockWidth).setFontWeight("bold").setHorizontalAlignment("center");
-            sheet.getRange(tableStartRow + 2, 2, 4, blockWidth).setHorizontalAlignment("center");
-            sheet.getRange(tableStartRow + 6, 2, 1, blockWidth).setFontWeight("bold").setFontColor("#10b981");
+              // จัดรูปแบบเป็นชุด (batch)
+              sheet.getRange(tableStartRow, 2, 2, blockWidth).setFontWeight("bold").setHorizontalAlignment("center");
+              sheet.getRange(tableStartRow + 2, 2, 4, blockWidth).setHorizontalAlignment("center");
+            }
+
+            // สีตัวอักษรแถว Duty ตามเกณฑ์: ต่ำกว่า 75% = สีแดง, ตั้งแต่ 75% ขึ้นไป = สีเขียว
+            // (ใส่สีใหม่ทุกครั้ง เพราะสีเก่าจากครั้งก่อนอาจค้างอยู่แม้ค่าไม่เปลี่ยน)
+            var dutyColors = [];
+            for (var dc = 0; dc < blockWidth; dc++) {
+              var dutyText = String(block[6][dc] || "");
+              var dutyMatch = dutyText.match(/([\d.]+)\s*%/);
+              var dutyNum = dutyMatch ? parseFloat(dutyMatch[1]) : NaN;
+              dutyColors.push(!isNaN(dutyNum) && dutyNum < 75 ? "#ef4444" : "#10b981");
+            }
+            sheet.getRange(tableStartRow + 6, 2, 1, blockWidth).setFontWeight("bold").setFontColors([dutyColors]);
           }
         }
 
@@ -670,10 +701,7 @@ function doPost(e) {
           sheet.getRange(tableStartRow, 1, 7, Math.min(ownMaxCol, normalMaxCol)).setBorder(true, true, true, true, true, true, "#334155", SpreadsheetApp.BorderStyle.SOLID);
         }
       }
-      // ซิงค์ชีตสำรอง Real-time Backup ให้ชีตเดือนนี้
-      try {
-        syncRealtimeBackup(ss, sheet);
-      } catch (backupErr) {}
+      // (ไม่มีการคัดลอกชีตสำรอง Backup — ตัดออกตามที่ผู้ใช้ต้องการ เพื่อความเร็วสูงสุดของทุกคำขอซิงค์)
       // ไม่เรียก autoResizeColumns ตอน sync เพราะคอลัมน์ตั้งไว้แล้วตั้งแต่ตอนสร้าง Template ช่วยให้ sync เร็วขึ้น 10 เท่า
     }
 

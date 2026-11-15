@@ -824,8 +824,16 @@
     }
 
     // Trigger Debounced Real-time Cloud Sync
-    function triggerDebouncedRealtimeSync() {
+    // เก็บรายชื่อ "เครื่องที่ถูกแก้ไข" เพื่อให้ auto-sync ส่งเฉพาะเครื่องนั้น (เร็วขึ้นหลายเท่า)
+    // เรียกแบบไม่ระบุ machineId = ถือว่าทุกอย่างเปลี่ยน → รอบถัดไปจะซิงค์ทุกเครื่อง
+    const pendingDirtyMachineIds = new Set();
+    function triggerDebouncedRealtimeSync(machineId) {
       saveStateToLocalStorage();
+      if (machineId) {
+        pendingDirtyMachineIds.add(machineId);
+      } else {
+        pendingDirtyMachineIds.clear();
+      }
       if (!state.googleSheetUrl || !state.autoSync) return;
       clearTimeout(autoSyncTimer);
       autoSyncTimer = setTimeout(() => {
@@ -855,12 +863,16 @@
       isSyncingInProgress = true;
       if (!silent) showToast("กำลังรวมข้อมูลและซิงค์ไปยัง Google Sheets...", "info");
 
+      // โหมด auto-sync (silent): ถ้ามีรายการเครื่องที่แก้ไขล่าสุด → ส่งเฉพาะเครื่องนั้น (กดปุ่มซิงค์เอง = ส่งทุกเครื่อง)
+      const dirtyIdsSnapshot = silent && pendingDirtyMachineIds.size > 0 ? Array.from(pendingDirtyMachineIds) : null;
+
       try {
         let recordsUpdated = 0;
 
         // 1. กรองเฉพาะเครื่องและวันที่ที่มีข้อมูลตัวเลขจริงเท่านั้น (ไม่ส่งวันว่างเปล่า 29 วันไปให้เสียเวลา)
         const machinesWithData = [];
         for (const machine of state.machines) {
+          if (dirtyIdsSnapshot && !dirtyIdsSnapshot.includes(machine.id)) continue;
           const rows = (machine.data || []).filter(d => {
             if (d.selected === false) return false;
             const hasTime = (d.ready && String(d.ready).trim() !== "") ||
@@ -891,56 +903,76 @@
           updateSyncBadge();
           return true;
         }
+        // ล้างคิวเครื่องที่สกปรก (ถ้าส่งล้มเหลวจะคืนกลับเข้าคิวใน catch)
+        pendingDirtyMachineIds.clear();
 
-        // 2. จัดกลุ่มเครื่องจักรหลายๆ เครื่องรวมกันเป็นชุดใหญ่ (Multi-Machine Batch)
-        // แทนที่จะส่งทีละเครื่อง เราแพ็ครวมหลายเครื่องพร้อมกันในคำขอเดียว (ไม่เกิน 1,800 ตัวอักษรต่อ URL เพื่อความเสถียรบนทุกเบราว์เซอร์)
-        const preparedList = [];
-        for (const mItem of machinesWithData) {
-          if (mItem.data.length > 10) {
-            // กรณีเครื่องเดียวมีข้อมูลมากกว่า 10 วัน ให้แบ่งก้อนละ 10 วัน เพื่อไม่ให้ URL ยาวเกิน
-            for (let i = 0; i < mItem.data.length; i += 10) {
-              preparedList.push({ name: mItem.name, data: mItem.data.slice(i, i + 10) });
-            }
-          } else {
-            preparedList.push(mItem);
-          }
-        }
-
-        const batches = [];
-        let currentBatch = [];
-        let currentLen = 0;
-
-        for (const item of preparedList) {
-          const itemStr = JSON.stringify(item);
-          if (currentBatch.length > 0 && (currentLen + itemStr.length) > 1800) {
-            batches.push(currentBatch);
-            currentBatch = [item];
-            currentLen = itemStr.length;
-          } else {
-            currentBatch.push(item);
-            currentLen += itemStr.length;
-          }
-        }
-        if (currentBatch.length > 0) {
-          batches.push(currentBatch);
-        }
-
-        // 3. ส่งข้อมูลในแต่ละ Batch (โดยปกติ 10-20 เครื่องจะถูกส่งพร้อมกันหมดใน 1-2 คำขอเท่านั้น!)
-        for (let b = 0; b < batches.length; b++) {
-          const payload = {
-            timestamp: new Date().toISOString(),
-            machines: batches[b]
-          };
-
-          const url = new URL(endpoint);
-          url.searchParams.set("action", "sync");
-          url.searchParams.set("payload", JSON.stringify(payload));
-
-          const response = await fetch(url.toString(), { method: "GET", cache: "no-store" });
-          if (!response.ok) throw new Error("HTTP " + response.status);
-          const result = await response.json();
+        // 2. ส่งข้อมูลแบบ POST คำขอเดียว (ส่งใน body ไม่มีข้อจำกัดความยาว URL)
+        //    ข้อมูลจึงถูกบันทึกครบทุกเครื่องทุกวันในคำขอเดียว และไม่มีการแย่ง Lock ของเซิร์ฟเวอร์
+        const buildPayload = (machineList) => ({
+          timestamp: new Date().toISOString(),
+          machines: machineList
+        });
+        const parseResult = (result) => {
           if (result.result !== "success") throw new Error(result.message || "Apps Script ปฏิเสธการบันทึก");
-          recordsUpdated += Number(result.recordsUpdated || 0);
+          return Number(result.recordsUpdated || 0);
+        };
+
+        let sentViaPost = false;
+        try {
+          const resp = await fetch(endpoint, {
+            method: "POST",
+            cache: "no-store",
+            headers: { "Content-Type": "text/plain;charset=utf-8" }, // text/plain เพื่อไม่ให้เบราว์เซอร์ยิง CORS preflight
+            body: JSON.stringify(buildPayload(machinesWithData))
+          });
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          recordsUpdated = parseResult(await resp.json());
+          sentViaPost = true;
+        } catch (postErr) {
+          console.warn("POST sync ใช้ไม่ได้ จะกลับไปส่งแบบ GET ทีละชุดแทน:", postErr);
+        }
+
+        // 3. ทางสำรอง: ถ้า POST ใช้ไม่ได้ (CORS/เครือข่าย) ส่งแบบ GET ทีละก้อนเล็กเรียงลำดับ
+        //    (ก้อนละ 10 วัน, ไม่เกิน 1,800 ตัวอักษรต่อ URL — ค่าที่ผ่านการใช้งานจริงว่าเสถียร)
+        if (!sentViaPost) {
+          const preparedList = [];
+          for (const mItem of machinesWithData) {
+            if (mItem.data.length > 10) {
+              for (let i = 0; i < mItem.data.length; i += 10) {
+                preparedList.push({ name: mItem.name, data: mItem.data.slice(i, i + 10) });
+              }
+            } else {
+              preparedList.push(mItem);
+            }
+          }
+
+          const batches = [];
+          let currentBatch = [];
+          let currentLen = 0;
+          for (const item of preparedList) {
+            const itemStr = JSON.stringify(item);
+            if (currentBatch.length > 0 && (currentLen + itemStr.length) > 1800) {
+              batches.push(currentBatch);
+              currentBatch = [item];
+              currentLen = itemStr.length;
+            } else {
+              currentBatch.push(item);
+              currentLen += itemStr.length;
+            }
+          }
+          if (currentBatch.length > 0) {
+            batches.push(currentBatch);
+          }
+
+          for (const batchMachines of batches) {
+            const url = new URL(endpoint);
+            url.searchParams.set("action", "sync");
+            url.searchParams.set("payload", JSON.stringify(buildPayload(batchMachines)));
+
+            const response = await fetch(url.toString(), { method: "GET", cache: "no-store" });
+            if (!response.ok) throw new Error("HTTP " + response.status);
+            recordsUpdated += parseResult(await response.json());
+          }
         }
 
         if (!silent) showToast(`ซิงค์สำเร็จรวม ${recordsUpdated} รายการ (เสร็จสิ้นทั้งหมด)`, "success", 4000);
@@ -948,6 +980,8 @@
         return true;
 
       } catch (err) {
+        // คืนรายการเครื่องที่ยังไม่ได้ซิงค์สำเร็จกลับเข้าคิว ให้รอบถัดไปของ auto-sync ลองใหม่
+        if (dirtyIdsSnapshot) dirtyIdsSnapshot.forEach(id => pendingDirtyMachineIds.add(id));
         console.error("Google Sheet Sync Error:", err);
         if (!silent) {
           showToast("ซิงค์ไม่สำเร็จ: " + err.message, "error", 7000);
@@ -963,6 +997,18 @@
       } finally {
         isSyncingInProgress = false;
       }
+    }
+
+    // Helper: แปลงตัวเลข serial เวลาของ Google Sheets (เช่น 1.000243056 = 24:00:21, 0.87068287 = 20:53:47)
+    // กลับเป็นข้อความ HH:MM:SS — เกิดกรณีเซลล์ในชีตไม่ได้เป็น format "@" แล้วเวลาถูกแปลงเป็นตัวเลข
+    function serialToTimeText(val) {
+      const s = String(val ?? "").trim();
+      if (!/^\d+(\.\d+)?$/.test(s)) return s;
+      const totalSec = Math.round(parseFloat(s) * 24 * 3600);
+      const hh = Math.floor(totalSec / 3600);
+      const mm = Math.floor((totalSec % 3600) / 60);
+      const ss = totalSec % 60;
+      return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
     }
 
     // Fetch Data from Google Sheets
@@ -992,10 +1038,10 @@
             selectedFiles: [],
             data: m.data.map(d => ({ 
               ...d, 
-              ready: routerMidnightTo24(d.ready || ""),
-              working: d.working || "",
-              waiting: d.waiting || "",
-              standstill: d.standstill || "",
+              ready: routerMidnightTo24(serialToTimeText(d.ready || "")),
+              working: serialToTimeText(d.working || ""),
+              waiting: serialToTimeText(d.waiting || ""),
+              standstill: serialToTimeText(d.standstill || ""),
               day: d.day || getDayNameFromDateStr(d.date),
               selected: true 
             }))
@@ -1910,6 +1956,7 @@
       if (!machine) return;
       // ตาราง Machine Status ต้องมีหนึ่งคอลัมน์ต่อหนึ่งวันที่ไม่ซ้ำกันเท่านั้น
       const removedDuplicateDates = deduplicateMachineDates(machine);
+      if (removedDuplicateDates) triggerDebouncedRealtimeSync(machineId);
 
       const headerDaysRow = document.getElementById(`headerDaysRow_${machineId}`);
       const headerDatesRow = document.getElementById(`headerDatesRow_${machineId}`);
@@ -1967,8 +2014,14 @@
           const val = row.key === 'duty'
             ? (item[row.key] === "" || item[row.key] === null || item[row.key] === undefined ? '' : `${item[row.key]}%`)
             : (item[row.key] || '');
+          // สีตัวอักษรแถว Duty ตามเกณฑ์: ต่ำกว่า 75% = สีแดง, ตั้งแต่ 75% ขึ้นไป = สีเขียว (ให้ตรงกับสีใน Google Sheet)
+          let cellColor = row.color;
+          if (row.key === 'duty') {
+            const dutyNum = parseFloat(item[row.key]);
+            cellColor = (!isNaN(dutyNum) && dutyNum < 75) ? 'text-rose-400' : 'text-emerald-400';
+          }
           trHtml += `
-            <td class="p-2 border-r border-slate-800 ${row.color} ${opacityClass}">
+            <td class="p-2 border-r border-slate-800 ${cellColor} ${opacityClass}">
               <input type="text" value="${escapeHtml(val)}" onchange="updateCell('${machineId}', ${idx}, '${row.key}', this.value)" class="editable-input w-full bg-transparent text-center focus:bg-slate-800 rounded focus:outline-none">
             </td>
           `;
@@ -1981,7 +2034,6 @@
       const selectedCount = machine.data.filter(d => d.selected !== false).length;
       document.getElementById(`totalDaysCount_${machineId}`).innerText = `${selectedCount} / ${machine.data.length}`;
       calculateAvgDuty(machineId);
-      if (removedDuplicateDates) triggerDebouncedRealtimeSync();
     }
 
     function updateCell(machineId, idx, key, value) {
@@ -2005,7 +2057,7 @@
           : value;
       }
       calculateAvgDuty(machineId);
-      triggerDebouncedRealtimeSync();
+      triggerDebouncedRealtimeSync(machineId);
     }
 
     function toggleDateSelection(machineId, idx, isSelected) {
@@ -2013,7 +2065,7 @@
       if (machine && machine.data[idx]) {
         machine.data[idx].selected = isSelected;
         renderMachineTable(machineId);
-        triggerDebouncedRealtimeSync();
+        triggerDebouncedRealtimeSync(machineId);
       }
     }
 
@@ -2022,7 +2074,7 @@
       if (machine) {
         machine.data.forEach(d => d.selected = selectStatus);
         renderMachineTable(machineId);
-        triggerDebouncedRealtimeSync();
+        triggerDebouncedRealtimeSync(machineId);
         showToast(selectStatus ? "เลือกทั้งหมดแล้ว" : "ยกเลิกการเลือกทั้งหมดแล้ว", "info");
       }
     }
@@ -2046,7 +2098,7 @@
           renderTabs();
           renderActiveView();
           populateDropdownSelector();
-          triggerDebouncedRealtimeSync();
+          triggerDebouncedRealtimeSync(machineId);
           showToast(`อัปเดตชื่อเครื่องจักรเป็น "${machine.name}" แล้ว`, "info");
         }
       }
@@ -2077,7 +2129,7 @@
       if (machine) {
         machine.data.sort((a, b) => parseDate(a.date) - parseDate(b.date));
         renderMachineTable(machineId);
-        triggerDebouncedRealtimeSync();
+        triggerDebouncedRealtimeSync(machineId);
         if (!silent) showToast("สลับจัดเรียงวันที่จากน้อยไปมาก (ซ้ายไปขวา) เรียบร้อยแล้ว", "success");
       }
     }
@@ -3083,7 +3135,7 @@
       const res = mergeParsedRowsIntoMachine(machine, rows);
       renderTabs();
       renderActiveView();
-      triggerDebouncedRealtimeSync();
+      triggerDebouncedRealtimeSync(machine.id);
 
       if (!silentDetails) {
         showToast(`อัปเดตตารางจาก${sourceLabel}: อัปเดต ${res.updated} วัน + เพิ่มใหม่ ${res.added} วัน สำเร็จ! กรุณาตรวจสอบค่าก่อนซิงก์จริง`, "success", 7000);
