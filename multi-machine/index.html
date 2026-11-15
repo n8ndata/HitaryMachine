@@ -252,13 +252,12 @@
           <label class="block text-xs font-semibold text-slate-300 mt-4 mb-2" for="adminGeminiModel">Gemini Model ของ API</label>
           <select id="adminGeminiModel" class="w-full rounded-xl bg-slate-950 border border-slate-700 focus:border-violet-400 outline-none text-white text-sm px-3 py-3">
             <option value="">อัตโนมัติ (ระบบเลือกโมเดลที่รองรับ)</option>
-            <option value="gemini-2.5-flash">Gemini 2.5 Flash (แนะนำ)</option>
-            <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
-            <option value="gemini-1.5-flash">Gemini 1.5 Flash</option>
+            <option value="gemini-3.8-flash">Gemini 3.8 Flash (แนะนำ - เสถียรล่าสุด)</option>
+            <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
+            <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
             <option value="gemini-3-flash-preview">Gemini 3 Flash Preview</option>
-            <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
-            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
-            <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite</option>
+            <option value="gemini-3.1-pro-preview">Gemini 3.1 Pro Preview (แม่นสุด / แพงสุด)</option>
+            <option value="gemini-2.5-flash">Gemini 2.5 Flash (เก่า - จะถูกย้ายไป 3.5 Flash-Lite ธ.ค. 2026)</option>
           </select>
           <p class="text-[11px] text-slate-500 mt-2">เลือกโมเดลที่ API Key ของคุณมีสิทธิ์ใช้งาน หรือเลือกอัตโนมัติเพื่อให้ระบบลองโมเดลสำรอง</p>
           <button onclick="saveAdminSettings()" class="w-full mt-4 rounded-xl py-3 bg-violet-600 hover:bg-violet-500 text-white text-sm font-bold"><i class="fa-solid fa-floppy-disk mr-2"></i>บันทึกการตั้งค่าทั้งหมด</button>
@@ -329,7 +328,7 @@
         </p>
         <ol class="list-decimal pl-4 space-y-1 text-slate-300">
           <li>เปิด Google Sheet ของคุณ &rarr; ไปที่เมนู <strong>ส่วนขยาย (Extensions) &rarr; Apps Script</strong></li>
-          <li>วางโค้ดสคริปต์เพื่อรับค่า POST (รองรับการเขียนข้อมูลรวมใน Master Sheet เว้นแถวคั่น)</li>
+          <li>วางโค้ดจากไฟล์ <strong>google_apps_script_complete_code.js</strong> (รองรับทั้ง GET action=sync/fetch และ POST)</li>
           <li>กด <strong>การทบทวนตั้งค่า (Deploy) &rarr; การสร้างการทบทวนตั้งค่าใหม่ (New Deployment)</strong></li>
           <li>เลือกประเภท <strong>Web App</strong>, ตั้งค่า ใครมีสิทธิ์เข้าถึง: <strong>"ทุกคน (Anyone)"</strong></li>
         </ol>
@@ -483,15 +482,15 @@
     // คีย์เก่าก่อนเปลี่ยนชื่อระบบ CNC → ROUTER (ใช้ย้ายข้อมูลที่บันทึกไว้ให้อัตโนมัติ ไม่ให้หาย)
     const LEGACY_STORAGE_KEY = "cnc_dashboard_persistent_state_real_month_v2";
 
-    // ลำดับโมเดล Gemini ที่จะลองใช้ (โมเดลมาตรฐานและโมเดลล่าสุด มี fallback อัตโนมัติเมื่อโมเดลถูก deprecate)
+    // ลำดับโมเดล Gemini ที่จะลองใช้ (มี fallback อัตโนมัติเมื่อโมเดลถูก deprecate)
+    // อัปเดต พ.ย. 2026: ตัด gemini-2.0-flash / gemini-1.5-flash ออกเพราะ Google ปิดให้ใช้งานแล้ว
+    // (ผู้ใช้ขอ "ไม่เอา Lite" → ตัดตระกูล Flash-Lite / Flash Lite ทั้งหมดออก)
     const GEMINI_MODEL_CANDIDATES = [
-      "gemini-2.5-flash",
-      "gemini-2.0-flash",
-      "gemini-1.5-flash",
-      "gemini-3-flash-preview",
       "gemini-3.8-flash",
-      "gemini-3.5-flash-lite",
-      "gemini-3.1-flash-lite"
+      "gemini-3.6-flash",
+      "gemini-3.5-flash",
+      "gemini-3-flash-preview",
+      "gemini-2.5-flash"
     ];
 
     // Helper: Map day index to English FULL day name (เช่น Thursday, Friday)
@@ -547,7 +546,7 @@
     let initialDemoState = {
       activeTab: "summary",
       googleSheetUrl: "https://script.google.com/macros/s/AKfycbxoWvfDPMTSq8iVsXT3si2xwtMNyNIq9m95FW6X8O75-FE1Fi_s1DEg2c35jcfN3bSy/exec",
-      autoSync: false, // เริ่มต้นปิด auto sync เพื่อป้องกันการส่งข้อมูลทุก 1.5 วินาที (ทำให้ชีต backup กระพริบ)
+      autoSync: true, // เริ่มต้นเปิด auto sync: แก้ไขปุ๊ปบันทึกลง Google Sheet ให้เองภายใน ~1.5 วินาที (ปิดได้ในการตั้งค่า)
       geminiApiKey: "",
       geminiModel: "",
       machines: allowedMachineNumbers.map(num => ({
@@ -580,6 +579,11 @@
             parsed.machines = normalizeMachinesList(parsed.machines, true);
             parsed.machines.forEach(m => { m.selectedFiles = []; });
           }
+          // ไมเกรต: สถานะเก่าที่ไม่เคยเก็บค่า autoSync (undefined) ให้เปิดใช้งานอัตโนมัติ (บันทึกลง Google Sheet ทุกครั้งที่แก้ไข)
+          if (typeof parsed.autoSync !== "boolean") parsed.autoSync = true;
+          // ไมเกรต: โมเดล Gemini ที่ Google ปิดให้ใช้แล้ว หรือที่ผู้ใช้ไม่ต้องการ (ตระกูล Lite) ให้กลับไปโหมดอัตโนมัติ
+          const RETIRED_GEMINI_MODELS = ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"];
+          if (RETIRED_GEMINI_MODELS.includes(parsed.geminiModel)) parsed.geminiModel = "";
           return parsed;
         }
       } catch (e) {
@@ -624,9 +628,12 @@
       updateSyncBadge();
       checkSavedMonthMismatch();
 
-      if (state.googleSheetUrl) {
-        setTimeout(() => {
-          fetchDataFromGoogleSheets(true);
+      if (state.googleSheetUrl && state.autoSync) {
+        setTimeout(async () => {
+          // 1) ดันข้อมูลที่ยังไม่ลง Sheet จากเครื่องนี้ขึ้นก่อน (กันการแก้ไขที่บันทึกไว้ถูกข้อมูลชีตทับ)
+          await syncAllToGoogleSheets(true);
+          // 2) แล้วค่อยดึงข้อมูลรวมล่าสุดจาก Sheet (รวมข้อมูลที่เครื่องอื่นซิงค์ไว้ด้วย)
+          await fetchDataFromGoogleSheets(true);
         }, 800);
       }
     });
@@ -692,10 +699,13 @@
       }
 
       try {
-        const url = new URL(urlStr);
-        url.searchParams.set('action', 'adminVerify');
-        url.searchParams.set('password', pw.trim());
-        const resp = await fetch(url.toString(), { cache: 'no-store' });
+        // ส่งรหัสผ่านผ่าน POST body (text/plain เพื่อเลี่ยง CORS preflight) แทนการแนบรหัสผ่านลง URL แบบ GET
+        const resp = await fetch(urlStr, {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action: 'adminVerify', password: pw.trim() })
+        });
         const text = await resp.text();
         let result = null;
         try { result = JSON.parse(text); } catch (_) {}
@@ -824,6 +834,7 @@
     }
 
     let isSyncingInProgress = false;
+    let lastAutoSyncErrorToastAt = 0; // เวลาที่แจ้งเตือน auto-sync ล้มเหลวล่าสุด (จำกัดไม่ให้สแปม toast)
 
     // ซิงค์ข้อมูลลง Google Sheets อย่างรวดเร็ว (Ultra-Fast Smart Multi-Machine Sync)
     async function syncAllToGoogleSheets(silent = false) {
@@ -938,7 +949,16 @@
 
       } catch (err) {
         console.error("Google Sheet Sync Error:", err);
-        if (!silent) showToast("ซิงค์ไม่สำเร็จ: " + err.message, "error", 7000);
+        if (!silent) {
+          showToast("ซิงค์ไม่สำเร็จ: " + err.message, "error", 7000);
+        } else {
+          // โหมดเงียบ (auto-sync): แจ้งเตือนเพื่อไม่ให้การซิงค์ที่ล้มเหลวหายไปเงียบ ๆ (จำกัด 1 ครั้ง/30 วินาที)
+          const now = Date.now();
+          if (now - lastAutoSyncErrorToastAt > 30000) {
+            lastAutoSyncErrorToastAt = now;
+            showToast("ซิงค์อัตโนมัติลง Google Sheet ไม่สำเร็จ: " + err.message, "error", 5000);
+          }
+        }
         return false;
       } finally {
         isSyncingInProgress = false;
@@ -3618,15 +3638,41 @@
     }
 
     function resetAllDemoData() {
-      if (confirm("ต้องการล้างข้อมูลทั้งหมดให้เป็นฟอร์มเปล่าของทุกเครื่องใช่หรือไม่?")) {
-        state = JSON.parse(JSON.stringify(initialDemoState));
-        localStorage.removeItem(LOCAL_STORAGE_KEY);
-        localStorage.removeItem(LEGACY_STORAGE_KEY);
-        renderTabs();
-        renderActiveView();
-        populateDropdownSelector();
-        updateSyncBadge();
-        showToast("รีเซ็ตข้อมูลทั้งหมดเป็นฟอร์มเปล่าเรียบร้อยแล้ว", "success");
+      if (!confirm("ต้องการล้างข้อมูลทั้งหมดให้เป็นฟอร์มเปล่าของทุกเครื่องใช่หรือไม่?")) return;
+      // ถ้าเชื่อมต่อ Sheet อยู่ ถามด้วยว่าจะล้างข้อมูลใน Google Sheet พร้อมกันหรือไม่
+      // (ถ้าไม่ล้างใน Sheet ระบบจะดึงข้อมูลเก่ากลับมาตอนเปิดหน้าเว็บครั้งถัดไป)
+      let clearSheet = false;
+      if (state.googleSheetUrl) {
+        clearSheet = confirm("ต้องการล้างข้อมูลใน Google Sheet ด้วยหรือไม่?\n\nระวัง: การกระทำนี้จะลบข้อมูลทั้งหมดในชีตรายเดือนทุกเดือน (รวมประวัติย้อนหลัง) และไม่สามารถย้อนคืนได้\n\nกด OK = ล้างทั้งเว็บและ Google Sheet\nกด Cancel = ล้างเฉพาะเว็บนี้ (คงข้อมูลใน Sheet ไว้)");
+      }
+      state = JSON.parse(JSON.stringify(initialDemoState));
+      localStorage.removeItem(LOCAL_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+      renderTabs();
+      renderActiveView();
+      populateDropdownSelector();
+      updateSyncBadge();
+      showToast("รีเซ็ตข้อมูลทั้งหมดเป็นฟอร์มเปล่าเรียบร้อยแล้ว", "success");
+      if (clearSheet) clearGoogleSheetAllData();
+    }
+
+    // ล้างข้อมูลทั้งหมดใน Google Sheet (ต้องอัปเดตโค้ด Apps Script เป็นเวอร์ชันล่าสุดที่รองรับ clearAll)
+    async function clearGoogleSheetAllData() {
+      const endpoint = (state.googleSheetUrl || "").trim();
+      if (!endpoint) return;
+      try {
+        const url = new URL(endpoint);
+        url.searchParams.set("action", "sync");
+        url.searchParams.set("payload", JSON.stringify({ clearAll: true }));
+        const response = await fetch(url.toString(), { method: "GET", cache: "no-store" });
+        const result = await response.json();
+        if (result.result === "success") {
+          showToast("ล้างข้อมูลใน Google Sheet สำเร็จ", "success");
+        } else {
+          showToast("ล้างข้อมูลใน Google Sheet ไม่สำเร็จ: " + (result.message || "โปรดอัปเดตโค้ด Apps Script เป็นเวอร์ชันล่าสุด"), "error", 7000);
+        }
+      } catch (err) {
+        showToast("ล้างข้อมูลใน Google Sheet ไม่สำเร็จ: " + err.message, "error", 7000);
       }
     }
 

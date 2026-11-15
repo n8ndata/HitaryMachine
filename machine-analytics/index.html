@@ -154,7 +154,7 @@
 
             <!-- Auto Sync Indicator -->
             <div class="hidden md:flex items-center space-x-1.5 px-2.5 py-1.5 rounded-xl bg-slate-800/60 border border-slate-700/60 text-[11px] text-cyan-400">
-                <i class="fa-solid fa-rotate text-xs animate-spin" id="autoSyncSpinner"></i>
+                <i class="fa-solid fa-rotate text-xs" id="autoSyncSpinner"></i>
                 <span>เรียลไทม์อัตโนมัติ</span>
             </div>
 
@@ -785,9 +785,19 @@ function doPost(e) {
     function machineSort(a, b) {
       return a.localeCompare(b, "en", { numeric: true, sensitivity: "base" });
     }
+    function parseTimestampValue(str) {
+      var s = String(str || "").trim();
+      // รองรับรูปแบบ dd.mm.yyyy hh:mm:ss ที่เว็บแอปใช้ (new Date("15.11.2026 ...") แปลงไม่ได้ = Invalid Date)
+      var m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s+(\d{1,2}):(\d{2}):(\d{2}))?/);
+      if (m) {
+        return new Date(+m[3], +m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)).getTime();
+      }
+      var d = new Date(s);
+      return isNaN(d.getTime()) ? null : d.getTime();
+    }
     function latestTimestamp(a, b) {
-      var da = new Date(a), db = new Date(b);
-      if (!isNaN(db.getTime()) &amp;&amp; (isNaN(da.getTime()) || db &gt; da)) return b;
+      var ta = parseTimestampValue(a), tb = parseTimestampValue(b);
+      if (tb !== null &amp;&amp; (ta === null || tb &gt; ta)) return b;
       return a || b || "-";
     }
     function severityRank(value) {
@@ -1001,7 +1011,7 @@ function formatMinutesToHoursOrMinutes(totalMin) {
 
         function open8DReportModal() {
             const events = getFilteredEvents();
-            const selectedMachine = document.getElementById('machineSelector').value;
+            const selectedMachine = (document.getElementById('machineSelector') || {}).value || "Tongtai No.10";
             
             const repMachine = document.getElementById('repMachineName');
             if (repMachine) repMachine.innerText = selectedMachine === "ALL" ? "ทุกเครื่องจักร (All Machines)" : selectedMachine;
@@ -1067,6 +1077,33 @@ function formatMinutesToHoursOrMinutes(totalMin) {
             if (modal) modal.classList.add('hidden');
         }
 
+        // ส่งข้อมูลไปยัง Google Apps Script Web App แบบอ่านผลลัพธ์จริงได้
+        // ใช้ Content-Type: text/plain เพื่อไม่ให้เบราว์เซอร์ยิง CORS preflight (GAS ยังอ่าน JSON จาก postData.contents ได้เท่าเดิม)
+        async function postToWebApp(payload) {
+            try {
+                const resp = await fetch(googleSheetsWebAppUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify(payload)
+                });
+                const result = await resp.json();
+                if (result && result.result === "success") return { ok: true };
+                return { ok: false, message: (result && (result.message || result.error)) || "Web App ปฏิเสธการบันทึก" };
+            } catch (err) {
+                // กรณี CORS/เครือข่ายบล็อกการอ่านผลลัพธ์ → ลองโหมด no-cors เป็นทางเลือกสุดท้าย (ส่งได้แต่ยืนยันผลไม่ได้)
+                try {
+                    await fetch(googleSheetsWebAppUrl, {
+                        method: 'POST', mode: 'no-cors',
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                        body: JSON.stringify(payload)
+                    });
+                    return { ok: true, unverified: true };
+                } catch (err2) {
+                    return { ok: false, message: (err2 && err2.message) || (err && err.message) || "เชื่อมต่อ Web App ไม่ได้" };
+                }
+            }
+        }
+
         function submitKPIReportToWebApp() {
             if (!googleSheetsWebAppUrl) {
                 showToast("กรุณาตั้งค่า Google Sheets Web App URL ก่อนส่งรายงาน", false);
@@ -1074,7 +1111,7 @@ function formatMinutesToHoursOrMinutes(totalMin) {
                 return;
             }
 
-            const selectedMachine = document.getElementById('machineSelector').value;
+            const selectedMachine = (document.getElementById('machineSelector') || {}).value || "Tongtai No.10";
             const events = getFilteredEvents();
             const totalDowntime = events.reduce((sum, ev) => sum + ev.downtimeMinutes, 0);
             const criticalCount = events.filter(ev => ev.severity === "CRITICAL").length;
@@ -1094,21 +1131,25 @@ function formatMinutesToHoursOrMinutes(totalMin) {
 
             showToast("กำลังส่งรายงาน KPI Report ไปยัง Web App...");
 
-            fetch(googleSheetsWebAppUrl, {
-                method: 'POST',
-                mode: 'no-cors',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(reportPayload)
-            }).then(() => {
-                showToast("ส่ง KPI Report ผ่าน Web App สำเร็จ!");
-            }).catch(err => {
-                showToast("เกิดข้อผิดพลาดในการส่งรายงาน", false);
+            postToWebApp(reportPayload).then(res => {
+                if (res.ok && res.unverified) {
+                    showToast("ส่ง KPI Report แล้ว แต่ไม่สามารถยืนยันผลจาก Web App ได้ (กรุณาตรวจสอบแท็บ KPI Reports ใน Sheet)", false);
+                } else if (res.ok) {
+                    showToast("ส่ง KPI Report สำเร็จ บันทึกลงแท็บ KPI Reports เรียบร้อย!");
+                } else {
+                    showToast("ส่ง KPI Report ไม่สำเร็จ: " + res.message, false);
+                }
             });
         }
 
         function saveSheetSettings() {
             const urlInput = document.getElementById('scriptUrlInput');
             const urlValue = urlInput ? urlInput.value.trim() : "";
+            // ตรวจสอบรูปแบบ URL ก่อนบันทึก (กันบันทึกค่าผิดแล้วไปเปิด badge "เชื่อมต่อ" โดยไม่มีการยืนยันจริง)
+            if (urlValue && !/^https:\/\/script\.google\.com\/macros\/s\//i.test(urlValue)) {
+                showToast("URL ไม่ถูกต้อง ต้องเป็น Google Apps Script Web App URL (https://script.google.com/macros/s/.../exec)", false);
+                return;
+            }
             googleSheetsWebAppUrl = urlValue;
             localStorage.setItem('router_sheets_url', urlValue);
             toggleSettingsModal();
@@ -1185,10 +1226,15 @@ function formatMinutesToHoursOrMinutes(totalMin) {
             if (autoSyncSpinner) autoSyncSpinner.classList.add('animate-spin');
 
             const callbackName = 'onSheetData_' + Math.floor(Math.random() * 100000);
-            window[callbackName] = function(data) {
+            let timeoutId = null;
+            const cleanup = () => {
+                if (timeoutId) { clearTimeout(timeoutId); timeoutId = null; }
                 delete window[callbackName];
                 const elem = document.getElementById(callbackName);
                 if (elem) elem.remove();
+            };
+            window[callbackName] = function(data) {
+                cleanup();
                 if (autoSyncSpinner) autoSyncSpinner.classList.remove('animate-spin');
 
                 if (data && data.result === "success" && Array.isArray(data.events)) {
@@ -1197,6 +1243,8 @@ function formatMinutesToHoursOrMinutes(totalMin) {
                     if (!silent && data.events.length > 0) {
                         showToast(`โหลดข้อมูลจาก Sheet สำเร็จ (${data.events.length} รายการ)`);
                     }
+                } else if (!silent) {
+                    showToast("ดึงข้อมูลจาก Google Sheet ไม่สำเร็จ: รูปแบบข้อมูลไม่ถูกต้อง", false);
                 }
             };
 
@@ -1205,10 +1253,18 @@ function formatMinutesToHoursOrMinutes(totalMin) {
             const delim = googleSheetsWebAppUrl.includes('?') ? '&' : '?';
             script.src = `${googleSheetsWebAppUrl}${delim}action=getAlarms&callback=${callbackName}`;
             script.onerror = function() {
-                delete window[callbackName];
-                script.remove();
+                const hadCallback = !!window[callbackName];
+                cleanup();
                 if (autoSyncSpinner) autoSyncSpinner.classList.remove('animate-spin');
+                if (!silent && hadCallback) showToast("เชื่อมต่อ Google Sheet ไม่สำเร็จ — ตรวจสอบ URL และการ Deploy Web App", false);
             };
+            // กันค้าง: ถ้า Web App ไม่ตอบกลับภายใน 15 วินาที ให้ล้าง callback และแจ้งเตือน
+            timeoutId = setTimeout(() => {
+                if (!window[callbackName]) return;
+                cleanup();
+                if (autoSyncSpinner) autoSyncSpinner.classList.remove('animate-spin');
+                if (!silent) showToast("ดึงข้อมูลจาก Google Sheet ไม่สำเร็จ (หมดเวลา) — ตรวจสอบ URL และการ Deploy Web App", false);
+            }, 15000);
             document.body.appendChild(script);
         }
 
@@ -1217,10 +1273,15 @@ function formatMinutesToHoursOrMinutes(totalMin) {
             if (!silent) showToast("กำลังดึงรายชื่อเครื่องจากแท็บ M/C...");
 
             const callbackName = 'onSheetMachines_' + Math.floor(Math.random() * 100000);
-            window[callbackName] = function(data) {
+            let timeoutId = null;
+            const cleanup = () => {
+                if (timeoutId) { clearTimeout(timeoutId); timeoutId = null; }
                 delete window[callbackName];
                 const elem = document.getElementById(callbackName);
                 if (elem) elem.remove();
+            };
+            window[callbackName] = function(data) {
+                cleanup();
 
                 if (data && data.result === "success" && Array.isArray(data.machines) && data.machines.length > 0) {
                     const selector = document.getElementById('machineSelector');
@@ -1241,6 +1302,8 @@ function formatMinutesToHoursOrMinutes(totalMin) {
                         renderDashboard();
                     }
                     if (!silent) showToast(`ดึงชื่อเครื่องจักรสำเร็จ ${data.machines.length} เครื่อง`);
+                } else if (!silent) {
+                    showToast("ดึงรายชื่อเครื่องจาก Google Sheet ไม่สำเร็จ (ตรวจสอบแท็บ M/C ใน Sheet)", false);
                 }
             };
 
@@ -1249,9 +1312,15 @@ function formatMinutesToHoursOrMinutes(totalMin) {
             const delim = googleSheetsWebAppUrl.includes('?') ? '&' : '?';
             script.src = `${googleSheetsWebAppUrl}${delim}action=getMachines&callback=${callbackName}`;
             script.onerror = function() {
-                delete window[callbackName];
-                script.remove();
+                const hadCallback = !!window[callbackName];
+                cleanup();
+                if (!silent && hadCallback) showToast("เชื่อมต่อ Google Sheet ไม่สำเร็จ — ตรวจสอบ URL และการ Deploy Web App", false);
             };
+            timeoutId = setTimeout(() => {
+                if (!window[callbackName]) return;
+                cleanup();
+                if (!silent) showToast("ดึงรายชื่อเครื่องจาก Google Sheet ไม่สำเร็จ (หมดเวลา)", false);
+            }, 15000);
             document.body.appendChild(script);
         }
 
@@ -1276,6 +1345,15 @@ function formatMinutesToHoursOrMinutes(totalMin) {
             } catch (err) {
                 return null;
             }
+        }
+
+        // แปลงข้อความ timestamp (รูปแบบ dd.mm.yyyy hh:mm:ss หรืออื่น ๆ) เป็นค่าเวลาเพื่อใช้เปรียบเทียบ
+        function logTimestampValue(ts) {
+            if (!ts) return null;
+            const parsed = parseLogTimestamp(String(ts).trim());
+            if (parsed && !isNaN(parsed.getTime())) return parsed.getTime();
+            const fallback = new Date(String(ts));
+            return isNaN(fallback.getTime()) ? null : fallback.getTime();
         }
 
         function extractAlarmTitle(msg, code) {
@@ -1311,6 +1389,9 @@ function formatMinutesToHoursOrMinutes(totalMin) {
             const selector = document.getElementById('machineSelector');
             const selectedMachine = selector ? selector.value : "Tongtai No.10";
             const targetMachine = selectedMachine !== "ALL" ? selectedMachine : "Tongtai No.10";
+            if (selectedMachine === "ALL") {
+                showToast("คำเตือน: ขณะเลือก 'ทุกเครื่องจักร' Log จะถูกบันทึกให้เป็นของ Tongtai No.10 (แนะนำเลือกเครื่องเป้าหมายก่อนอัปโหลด)", false);
+            }
 
             lines.forEach(line => {
                 const t = line.trim();
@@ -1543,6 +1624,7 @@ function formatMinutesToHoursOrMinutes(totalMin) {
                     aggMap[key] = {
                         machine: ev.machine,
                         timestamp: ev.timestamp,
+                        tsValue: logTimestampValue(ev.timestamp),
                         code: ev.code,
                         groupName: ev.groupName,
                         severity: ev.severity,
@@ -1553,7 +1635,12 @@ function formatMinutesToHoursOrMinutes(totalMin) {
                 }
                 aggMap[key].totalDowntime += ev.downtimeMinutes;
                 aggMap[key].count += 1;
-                if (ev.timestamp) aggMap[key].timestamp = ev.timestamp; // latest
+                // เลือก timestamp "ล่าสุด" จริง ๆ (เทียบค่าเวลา ไม่ใช่ลำดับการวนลูป)
+                const tsVal = logTimestampValue(ev.timestamp);
+                if (tsVal !== null && (aggMap[key].tsValue === undefined || tsVal >= aggMap[key].tsValue)) {
+                    aggMap[key].tsValue = tsVal;
+                    aggMap[key].timestamp = ev.timestamp;
+                }
                 if (ev.severity === "CRITICAL") aggMap[key].severity = "CRITICAL";
                 if (ev.message) aggMap[key].message = ev.message;
             });
@@ -1681,15 +1768,14 @@ function formatMinutesToHoursOrMinutes(totalMin) {
                 events: events
             };
 
-            fetch(googleSheetsWebAppUrl, {
-                method: 'POST',
-                mode: 'no-cors',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            }).then(() => {
-                showToast("ซิงค์ข้อมูลลง History Data Alarm สำเร็จ!");
-            }).catch(err => {
-                if (!isAutomatic) showToast("เกิดข้อผิดพลาดในการซิงค์ข้อมูล", false);
+            postToWebApp(payload).then(res => {
+                if (res.ok && res.unverified) {
+                    showToast("ส่งข้อมูลไปยัง Sheet แล้ว แต่ไม่สามารถยืนยันผลได้ (กรุณาตรวจสอบแท็บ History Data Alarm)", false);
+                } else if (res.ok) {
+                    showToast("ซิงค์ข้อมูลลง History Data Alarm สำเร็จ!");
+                } else {
+                    showToast("ซิงค์ลง Google Sheet ไม่สำเร็จ: " + res.message, false);
+                }
             });
         }
 
@@ -1756,10 +1842,17 @@ function formatMinutesToHoursOrMinutes(totalMin) {
         }
 
         function clearAllData() {
-            if (confirm("คุณต้องการล้างข้อมูลสะสมทั้งหมดทุกเครื่องใช่หรือไม่?")) {
+            if (confirm("คุณต้องการล้างข้อมูลสะสมทั้งหมดทุกเครื่องใช่หรือไม่?\n(จะล้างทั้งบนหน้าเว็บและแท็บ History Data Alarm ใน Google Sheet — มิฉะนั้นระบบจะดึงข้อมูลเก่ากลับมาอัตโนมัติ)")) {
                 allProcessedEvents = [];
                 renderDashboard();
                 showToast("ล้างข้อมูลเรียบร้อยแล้ว");
+                // ส่ง events ว่างไปให้ Apps Script เขียนทับ/ล้างแท็บ History Data Alarm ด้วย
+                if (googleSheetsWebAppUrl) {
+                    postToWebApp({ selectedMachine: "ALL", events: [] }).then(res => {
+                        if (res.ok && !res.unverified) showToast("ล้างข้อมูลใน Google Sheet เรียบร้อยด้วย");
+                        else if (!res.ok) showToast("ล้างข้อมูลใน Google Sheet ไม่สำเร็จ: " + res.message, false);
+                    });
+                }
             }
         }
     </script>

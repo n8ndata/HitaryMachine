@@ -442,6 +442,35 @@ function doPost(e) {
     }
 
     var contents = JSON.parse(e.postData.contents);
+
+    // โหมดล้างข้อมูลทั้งหมด: ใช้ตอนผู้ใช้กดรีเซ็ตพร้อมเลือก "ล้างใน Google Sheet ด้วย"
+    // จะลบชีตรายเดือน (ROUTER_/CNC_Dashboard_...) และชีต Master เก่าทั้งหมด แล้วสร้าง Template ของเดือนปัจจุบันใหม่
+    if (contents.clearAll === true) {
+      var ssClear = SpreadsheetApp.getActiveSpreadsheet();
+      var nowC = new Date();
+      var curName = monthSheetName(nowC.getFullYear(), nowC.getMonth());
+      var curSheet = ssClear.getSheetByName(curName);
+      if (!curSheet) {
+        curSheet = ssClear.insertSheet(curName);
+      }
+      // ล้างข้อมูลเดิมของชีตเดือนปัจจุบันแล้วสร้าง Template ฟอร์มเปล่าใหม่ให้เรียบร้อย
+      curSheet.clear();
+      buildMonthlyTemplate(curSheet, nowC.getFullYear(), nowC.getMonth());
+      ssClear.getSheets().forEach(function (sh) {
+        var shName = sh.getName();
+        if (shName === curName) return;
+        if (/^(?:ROUTER|CNC)_Dashboard_/.test(shName) || shName === "ROUTER_Master_Dashboard" || shName === "CNC_Master_Dashboard") {
+          try { ssClear.deleteSheet(sh); } catch (_) {}
+        }
+      });
+      try { syncRealtimeBackup(ssClear); } catch (_) {}
+      return ContentService.createTextOutput(JSON.stringify({
+        result: "success",
+        recordsUpdated: 0,
+        message: "ล้างข้อมูลใน Google Sheet สำเร็จ (ลบชีตรายเดือนทั้งหมดแล้ว)"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
     var machines = contents.machines || [];
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     migrateLegacySheetNames(ss); // ย้ายชื่อชีตเก่า CNC_... → ROUTER_... (ครั้งแรกครั้งเดียว)
